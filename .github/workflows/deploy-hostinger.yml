@@ -1,0 +1,99 @@
+name: Deploy Git to Hostinger (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gamb-whatsapp-hostinger
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify complete application is committed
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in package.json server.mjs index.html src/app.mjs src/transcription.mjs; do
+            test -s "$file" || { echo "::error::Missing $file. Commit the application before deploying."; exit 1; }
+          done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test
+      - run: npm run check
+
+  deploy:
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: homologacao
+    steps:
+      - name: Check SSH configuration
+        env:
+          DEPLOY_HOST: ${{ secrets.HOSTINGER_HOST }}
+          DEPLOY_USER: ${{ secrets.HOSTINGER_USER }}
+          DEPLOY_PORT: ${{ secrets.HOSTINGER_PORT }}
+          DEPLOY_PATH: ${{ secrets.HOSTINGER_APP_DIR }}
+          DEPLOY_KEY: ${{ secrets.HOSTINGER_SSH_PRIVATE_KEY }}
+          HOST_KEYS: ${{ secrets.HOSTINGER_SSH_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for var in DEPLOY_HOST DEPLOY_USER DEPLOY_PORT DEPLOY_PATH DEPLOY_KEY HOST_KEYS; do
+            test -n "${!var}" || { echo "::error::Missing required SSH secret: $var"; exit 1; }
+          done
+          [[ "$DEPLOY_PORT" =~ ^[0-9]+$ ]] || exit 1
+          [[ "$DEPLOY_PATH" =~ ^/home/[A-Za-z0-9_./-]+/gamb-whatsapp-conect$ ]] || {
+            echo "::error::HOSTINGER_APP_DIR must be an isolated /home/.../gamb-whatsapp-conect directory"; exit 1;
+          }
+      - name: Checkout Git commit on the Hostinger SSH server
+        env:
+          DEPLOY_HOST: ${{ secrets.HOSTINGER_HOST }}
+          DEPLOY_USER: ${{ secrets.HOSTINGER_USER }}
+          DEPLOY_PORT: ${{ secrets.HOSTINGER_PORT }}
+          DEPLOY_PATH: ${{ secrets.HOSTINGER_APP_DIR }}
+          DEPLOY_KEY: ${{ secrets.HOSTINGER_SSH_PRIVATE_KEY }}
+          HOST_KEYS: ${{ secrets.HOSTINGER_SSH_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/gamb_deploy_key
+          printf '%s\n' "$HOST_KEYS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/gamb_deploy_key ~/.ssh/known_hosts
+          ssh -o StrictHostKeyChecking=yes -i ~/.ssh/gamb_deploy_key -p "$DEPLOY_PORT" \
+            "$DEPLOY_USER@$DEPLOY_HOST" bash -s -- "$DEPLOY_PATH" "$GITHUB_SHA" <<'REMOTE'
+          set -euo pipefail
+          app_dir="$1"
+          commit="$2"
+          case "$app_dir" in /home/*/gamb-whatsapp-conect) ;; *) echo 'Invalid isolated app path'; exit 1 ;; esac
+          command -v git >/dev/null || { echo 'git is not installed on hosting'; exit 1; }
+          if [ ! -e "$app_dir/.git" ]; then
+            [ ! -e "$app_dir" ] || { echo 'Destination already exists and is not a Git repository'; exit 1; }
+            mkdir -p "$(dirname "$app_dir")"
+            git clone --no-checkout https://github.com/gamberine/gamb-whatsapp-conect.git "$app_dir"
+          fi
+          cd "$app_dir"
+          origin="$(git remote get-url origin)"
+          [ "$origin" = 'https://github.com/gamberine/gamb-whatsapp-conect.git' ] || {
+            echo 'Existing destination is linked to a different repository'; exit 1;
+          }
+          git diff --quiet && git diff --cached --quiet || {
+            echo 'Uncommitted changes on hosting; refusing destructive checkout'; exit 1;
+          }
+          git fetch --depth=1 origin "$commit"
+          git checkout --detach --force "$commit"
+          test -s package.json && test -s server.mjs
+          command -v node >/dev/null || { echo 'Node.js not configured on hosting'; exit 1; }
+          node --version
+          npm test
+          npm run check
+          echo 'Repository synced. Configure/start the Node.js app in Hostinger hPanel and verify HTTPS health manually.'
+          REMOTE
+          rm -f ~/.ssh/gamb_deploy_key
